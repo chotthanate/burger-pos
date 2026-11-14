@@ -1,0 +1,20 @@
+<!doctype html><html lang="th"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div><script type="module">
+import React,{useState} from 'react';
+import {createRoot} from 'react-dom/client';
+import '../src/styles.css';
+import ReceiptScreen from '../src/ReceiptScreen.jsx';
+function App(){
+ const [count,setCount]=useState(Number(localStorage.getItem('qa-received')||0));
+ const receipt={receipt_id:'qa-bill',transaction_no:'QA-BILL',transaction_date:'2026-11-15',supplier_name:'Supplier QA',status:count===10?'received':'pending',lines:[{line_id:'qa-line',item_name:'ขนมปัง',quantity:10,quantity_received:count,unit:'ชิ้น'}],checks:[]};
+ async function receive(payload){
+  const saved=JSON.parse(localStorage.getItem('qa-confirmed')||'[]');
+  if(saved.includes(payload.request_id))return {status:'duplicate'};
+  const next=count+payload.lines[0].quantity;localStorage.setItem('qa-received',String(next));setCount(next);
+  localStorage.setItem('qa-confirmed',JSON.stringify([...saved,payload.request_id]));
+  if(!localStorage.getItem('qa-lost-response')){localStorage.setItem('qa-lost-response','1');throw new Error('network response lost');}
+  return {status:next===10?'received':'partial'};
+ }
+ return React.createElement(ReceiptScreen,{receipts:[receipt],loading:false,error:'',onReceive:receive,onRefresh:()=>setCount(Number(localStorage.getItem('qa-received')||0))});
+}
+createRoot(document.getElementById('root')).render(React.createElement(App));
+</script></html>

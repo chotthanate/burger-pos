@@ -1,5 +1,13 @@
 # Work Status
 
+## 2026-11-15: Prepared Burger 1.9 partial purchase receiving
+
+- Version 1.9/code 10 adds per-bill checkbox receiving, actual quantities, partial/final receipt and recent history. An uncertain network response persists the exact request ID/payload across reload; no automatic stock re-add on retry. Old sales, shifts, queues, recipes and photos are untouched.
+- Uses `public.burger_purchase_receipts` and `public.burger_receive_purchase`, deployed in BOY Central migration `20261114231132_burger_partial_purchase_receipts`. These validate an active Burger device token and use the existing purchase receipts, balances and stock movements. The old full-bill receiver rejects partially received bills; finish those in the new POS until the web gets a line-level receiver.
+- Vite build passed, `tests/receipt-submission.test.mjs` 3/3 passed, browser fixture passed partial/final receiving, lost response, reload retry, history and 390 px overflow. Backend SQL rollback tests cover invalid token, partial/final receipt, duplicate, stale conflict, excess, weighted-value rounding and legacy double-count guard. No tablet install or data clearing performed; APK/configuration/device verification still required when the Burger tablet is connected.
+- Capacitor android/core/cli pinned to 8.5.1 for the native proxy security fix (GHSA-rvm3-566m-v7fv). Other npm audit findings remain in the toolchain; do not call the full dependency audit clean. Existing large-chunk/Browserslist build warnings remain.
+- BOY legacy Tawana/BigC Central finance cutover is still OFF. Google consent completed, but activation awaits explicit approval for the two public boolean verifier/status wrappers; shared expense forms already have immediate/delivery request support. Do not enable `VITE_CENTRAL_FINANCE_V2` or install an unconfigured APK merely because this source is pushed.
+
 ## 2026-11-05: Prepared central shift-close v2 (disabled)
 
 - เตรียม 1.8: สร้างคิว SHIFT_CLOSE ก่อนปิดกะในเครื่องและส่ง UUID กะ/ยอดตามช่องทางชำระไป `public.pos_record_shift_close` แบบ idempotent; คิว Sheet เดิมยังอยู่ ไม่ล้าง IndexedDB หรือประวัติ

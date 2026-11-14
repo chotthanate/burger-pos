@@ -4,7 +4,7 @@ const DEVICE_TOKEN_KEY = "boy-burger-central-device-token";
 const DEVICE_ID_KEY = "boy-burger-central-device-id";
 const DEVICE_CODE_KEY = "boy-burger-central-device-code";
 const DEFAULT_DEVICE_CODE = "BURGER-POS-01";
-const APP_VERSION = "1.8";
+const APP_VERSION = "1.9";
 const CENTRAL_STOCK_NAME_ALIASES = {
   "ขนมปังเบอร์เกอร์": "ขนมปัง",
   ชีส: "ชีส Allowrie",
@@ -102,20 +102,20 @@ export async function getBoyCentralSyncState() {
 
 export async function getBoyCentralPendingReceipts() {
   const auth = await ensureBoyCentralDeviceSession();
-  const { data, error } = await supabase.rpc("pos_pending_receipts", {
+  const { data, error } = await supabase.rpc("burger_purchase_receipts", {
     device_token: auth.user.deviceToken,
   });
   if (error) throw error;
   return Array.isArray(data) ? data : [];
 }
 
-export async function receiveBoyCentralPurchaseReceipt(receiptId) {
+export async function receiveBoyCentralPurchaseReceipt(payload) {
   const auth = await ensureBoyCentralDeviceSession();
-  const { data, error } = await supabase.rpc("pos_receive_purchase_receipt", {
+  const { data, error } = await supabase.rpc("burger_receive_purchase", {
     device_token: auth.user.deviceToken,
-    receipt_id: receiptId,
+    payload,
   });
-  if (error) throw error;
+  if (error) { error.definite=Boolean(error.code&&!['FETCH_ERROR','TIMEOUT'].includes(error.code));throw error; }
   return data;
 }
 

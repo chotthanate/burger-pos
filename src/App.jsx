@@ -34,6 +34,7 @@ import {
   X,
 } from "lucide-react";
 import { createLayout } from "animejs";
+import PurchaseReceiptScreen from './ReceiptScreen.jsx';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   categories,
@@ -773,20 +774,16 @@ export default function App() {
     }
   }
 
-  async function receivePendingReceipt(receiptId) {
-    const confirmed = window.confirm("ยืนยันว่ารับสินค้าครบแล้วและเพิ่มเข้าสต็อกใช่ไหม?");
-    if (!confirmed) return;
-    setPendingReceiptsLoading(true);
+  async function receivePendingReceipt(payload) {
     setPendingReceiptsError("");
     try {
-      await receiveBoyCentralPurchaseReceipt(receiptId);
-      setPendingReceipts((current) => current.filter((receipt) => receipt.receipt_id !== receiptId));
+      const result=await receiveBoyCentralPurchaseReceipt(payload);
       await pullCentralStock({ force: true });
-      await loadPendingReceipts({ quiet: true });
+      await loadPendingReceipts();
+      return result;
     } catch (error) {
       setPendingReceiptsError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setPendingReceiptsLoading(false);
+      throw error;
     }
   }
 
@@ -1565,7 +1562,7 @@ export default function App() {
             />
           ) : null}
           {activeTab === "receipts" ? (
-            <PendingReceiptsScreen
+            <PurchaseReceiptScreen
               error={pendingReceiptsError}
               loading={pendingReceiptsLoading}
               onReceive={receivePendingReceipt}
@@ -3162,48 +3159,6 @@ function PaymentModal({ cart, onClose, onSubmit, total }) {
         </div>
       </div>
     </div>
-  );
-}
-
-function PendingReceiptsScreen({ error, loading, onReceive, onRefresh, receipts }) {
-  return (
-    <section className="content-section pending-receipts-screen">
-      <div className="panel-title pending-receipts-title">
-        <div>
-          <h3>สินค้าที่ซื้อแล้ว รอของมาถึง</h3>
-          <p>รับจาก POS หรือเว็บไซต์ก็ได้ เมื่อรับแล้วรายการจะหายจากทั้งสองฝั่ง</p>
-        </div>
-        <button className="ghost-button" disabled={loading} onClick={onRefresh} type="button"><RefreshCw size={17} /> โหลดใหม่</button>
-      </div>
-      {error ? <div className="sync-error"><AlertTriangle size={18} /><span>โหลดรายการไม่สำเร็จ: {error}</span></div> : null}
-      {!receipts.length && !loading ? <div className="empty-state">ไม่มีสินค้ารอรับ</div> : null}
-      {!receipts.length && loading ? <div className="empty-state">กำลังโหลดรายการรอรับ…</div> : null}
-      <div className="pending-receipts-grid">
-        {receipts.map((receipt) => {
-          const lines = Array.isArray(receipt.lines) ? receipt.lines : [];
-          const createdAt = new Date(receipt.created_at || receipt.transaction_date);
-          const dateLabel = Number.isNaN(createdAt.getTime())
-            ? receipt.transaction_date
-            : createdAt.toLocaleString("th-TH", { dateStyle: "medium", timeStyle: "short" });
-          return (
-            <article className="pending-receipt-card" key={receipt.receipt_id}>
-              <header>
-                <div><strong>{receipt.transaction_no || "รายการซื้อ"}</strong><small>{dateLabel} · {lines.length} รายการ</small></div>
-                <b>{money(Number(receipt.total_amount || 0))} บาท</b>
-              </header>
-              <div className="pending-receipt-lines">
-                {lines.map((line) => (
-                  <div key={line.line_id}><span>{line.item_name || "สินค้า"}</span><strong>{Number(line.quantity || 0).toLocaleString("th-TH", { maximumFractionDigits: 3 })} {line.unit || ""}</strong></div>
-                ))}
-              </div>
-              <button className="primary-button" disabled={loading} onClick={() => onReceive(receipt.receipt_id)} type="button">
-                <PackageCheck size={19} /> รับสินค้าเข้าสต็อก
-              </button>
-            </article>
-          );
-        })}
-      </div>
-    </section>
   );
 }
 
