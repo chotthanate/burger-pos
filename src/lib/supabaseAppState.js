@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { SUPABASE_STORE_ID, isSupabaseConfigured, supabase } from "./supabaseClient.js";
+import { mergeIngredientSettings } from './stockManagement.js';
 
 const SUPABASE_SYNC_DEBOUNCE_MS = 750;
 const SHEET_SYNC_DEBOUNCE_MS = 1500;
@@ -35,6 +36,7 @@ function mergeStateValue(key, incoming, current) {
     return incoming;
   }
   if (key === "purchaseUnits") return mergeRecordsById(current, incoming);
+  if (key === "ingredients" && isSupabaseConfigured) return mergeIngredientSettings(incoming, current);
   if (key === "products") return mergeProductsWithLocalImages(incoming, current);
   if (key === "orders") {
     return mergeRecordsById(current, incoming)
@@ -185,7 +187,7 @@ export function useSupabaseAppState(stateSources, { storeId = SUPABASE_STORE_ID,
         }
         const nextValue = mergeStateValue(row.key, row.payload, entry[0]);
         rememberRemoteValue(lastSerializedRef, row.key, row.payload, nextValue);
-        entry[1](nextValue);
+        entry[1](row.key === 'ingredients' ? current => mergeStateValue(row.key, row.payload, current) : nextValue);
       }
       queueMicrotask(() => {
         applyingRemoteRef.current = false;
@@ -230,7 +232,7 @@ export function useSupabaseAppState(stateSources, { storeId = SUPABASE_STORE_ID,
           applyingRemoteRef.current = true;
           const nextValue = mergeStateValue(row.key, row.payload, entry[0]);
           rememberRemoteValue(lastSerializedRef, row.key, row.payload, nextValue);
-          entry[1](nextValue);
+          entry[1](row.key === 'ingredients' ? current => mergeStateValue(row.key, row.payload, current) : nextValue);
           queueMicrotask(() => {
             applyingRemoteRef.current = false;
           });
@@ -288,7 +290,7 @@ export function useSupabaseAppState(stateSources, { storeId = SUPABASE_STORE_ID,
           continue;
         }
         rememberRemoteValue(lastSerializedRef, row.key, row.payload, nextValue);
-        entry[1](nextValue);
+        entry[1](row.key === 'ingredients' ? current => mergeStateValue(row.key, row.payload, current) : nextValue);
       }
       queueMicrotask(() => {
         applyingRemoteRef.current = false;

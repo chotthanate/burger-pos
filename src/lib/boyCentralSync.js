@@ -4,7 +4,7 @@ const DEVICE_TOKEN_KEY = "boy-burger-central-device-token";
 const DEVICE_ID_KEY = "boy-burger-central-device-id";
 const DEVICE_CODE_KEY = "boy-burger-central-device-code";
 const DEFAULT_DEVICE_CODE = "BURGER-POS-01";
-const APP_VERSION = "1.9";
+const APP_VERSION = "1.10";
 const CENTRAL_STOCK_NAME_ALIASES = {
   "ขนมปังเบอร์เกอร์": "ขนมปัง",
   ชีส: "ชีส Allowrie",
@@ -240,6 +240,14 @@ export async function sendBoyCentralJob(job) {
   if (!auth.user) throw new Error("เครื่อง POS ยังเชื่อม BOY Central ไม่สำเร็จ");
   if (job.type === "ORDER") return sendOrder(job);
   if (job.type === "ORDER_VOID") return sendVoid(job);
+  if (job.type === 'STOCK_ADJUST') {
+    const { data, error } = await supabase.rpc('pos_sync_event', {
+      device_token: auth.user.deviceToken, event: job.event,
+    }).abortSignal(AbortSignal.timeout(15000));
+    if (error) throw error;
+    if (!['processed', 'duplicate'].includes(data?.status)) throw new Error('ฐานกลางยังไม่ยืนยันการปรับสต็อก');
+    return data;
+  }
   if (job.type === "SHIFT_CLOSE") {
     const {data,error}=await supabase.rpc('pos_record_shift_close',{device_token:auth.user.deviceToken,payload:job.payload});
     if(error)throw error;return data;

@@ -480,7 +480,7 @@ function buildStockMovementRows(movements, sourceType) {
       movement.ingredientName || "",
       movement.quantityBefore ?? "",
       Number(movement.quantityDelta || 0),
-      Number(movement.quantityAfter || 0),
+      movement.quantityAfter == null ? '' : Number(movement.quantityAfter),
       movement.unit || "",
       sourceType,
       movement.sourceId || "",

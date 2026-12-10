@@ -82,8 +82,10 @@ function getJobTime(job) {
 
 function requestToPromise(request, tx) {
   return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
+    // A successful request can still be rolled back by its transaction.
+    tx.oncomplete = () => resolve(request.result);
     request.onerror = () => reject(request.error);
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('บันทึกคิวในเครื่องไม่สำเร็จ'));
   });
 }

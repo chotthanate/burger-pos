@@ -9,6 +9,7 @@ export function getIngredientMap(ingredients) {
 }
 
 export function getProductRequirements(productId, modifierIds = [], catalog = {}) {
+  if (catalog.products?.find(product => product.id === productId)?.trackStock === false) return [];
   const activeRecipes = catalog.recipes || recipes;
   const activeModifierRecipes = catalog.modifierRecipes || modifierRecipes;
   const required = new Map();
@@ -31,6 +32,7 @@ export function getProductRequirements(productId, modifierIds = [], catalog = {}
 export function getCartRequirements(cart, catalog = {}) {
   const required = new Map();
   cart.forEach((item) => {
+    if (item.product.trackStock === false) return;
     getProductRequirements(item.product.id, item.modifierIds, catalog).forEach((line) => {
       addRequired(required, line.ingredientId, line.quantity * item.quantity);
     });
@@ -39,9 +41,10 @@ export function getCartRequirements(cart, catalog = {}) {
 }
 
 export function getOrderRequirements(order, catalog = {}) {
+  if (Array.isArray(order.stockRequirements)) return order.stockRequirements;
   const required = new Map();
   (order.items || []).forEach((item) => {
-    getProductRequirements(item.productId, item.modifierIds || [], catalog).forEach((line) => {
+    getProductRequirements(item.productId, item.modifierIds || [], { ...catalog, products: [] }).forEach((line) => {
       addRequired(required, line.ingredientId, line.quantity * Number(item.quantity || 0));
     });
   });

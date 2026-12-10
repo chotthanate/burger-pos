@@ -8247,6 +8247,13 @@ body,
   gap: 0;
 }
 
+/* Pack quantities need two readable columns on a phone. */
+@media (max-width: 640px) {
+  .inventory-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  .inventory-card { aspect-ratio: auto !important; min-height: 132px !important; }
+  .inventory-card > strong { white-space: normal; overflow-wrap: anywhere; }
+}
+
 /* General expense master and non-stock expense preview. */
 .general-expense-preview {
   min-height: 42px;

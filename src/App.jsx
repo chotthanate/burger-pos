@@ -82,6 +82,7 @@ import {
   sendBoyCentralJob,
 } from "./lib/boyCentralSync.js";
 import { useIndexedDbPersistentState, usePersistentState } from "./lib/storage.js";
+import { formatPackStock, normalizePackSize, makeStockAdjustmentJob } from './lib/stockManagement.js';
 
 const navItems = [
   { id: "pos", label: "ขาย", icon: Store, children: [{ id: "sales-history", label: "ประวัติขาย", tab: "pos", view: "history" }] },
@@ -444,10 +445,13 @@ export default function App() {
   const sheetQueueSyncingRef = useRef(false);
   const centralQueueSyncingRef = useRef(false);
   const centralStockSyncingRef = useRef(false);
+  const stockRevisionRef = useRef(0);
+  const stockAdjustmentBusyRef = useRef(false);
+  const stockMutationPendingRef = useRef(false);
   const lastCentralStockPullAtRef = useRef(0);
   const receiptPollRef = useRef({ busy: false, lastAttempt: 0, failures: 0 });
 
-  const catalog = useMemo(() => ({ recipes, modifierRecipes }), [recipes, modifierRecipes]);
+  const catalog = useMemo(() => ({ recipes, modifierRecipes, products }), [recipes, modifierRecipes, products]);
   const printOptions = resolvedSettings.defaultPrintOptions || defaultSettings.defaultPrintOptions;
   const appStateSources = useMemo(() => ({
     menuCategories: [menuCategories, setMenuCategories],
@@ -727,16 +731,19 @@ export default function App() {
   }
 
   async function pullCentralStock({ force = false } = {}) {
-    if (isTestMode || centralStockSyncingRef.current) return { skipped: true };
+    if (isTestMode || centralStockSyncingRef.current || stockMutationPendingRef.current) return { skipped: true };
     if (!force && Date.now() - lastCentralStockPullAtRef.current < CENTRAL_STOCK_REFRESH_MIN_GAP_MS) {
       return { skipped: true, reason: "cooldown" };
     }
     centralStockSyncingRef.current = true;
     try {
-      const jobs = await listLocalJobs("centralSyncJobs").catch(() => []);
+      const revision = stockRevisionRef.current;
+      const jobs = await listLocalJobs("centralSyncJobs");
       const pending = jobs.filter((job) => job.status !== "SYNCED");
-      if (pending.length && !force) return { skipped: true, pending: pending.length };
+      if (pending.length) return { skipped: true, pending: pending.length };
       const snapshot = await getBoyCentralSyncState();
+      const latestJobs = await listLocalJobs('centralSyncJobs');
+      if (stockMutationPendingRef.current || revision !== stockRevisionRef.current || latestJobs.some(job => job.status !== 'SYNCED')) return { skipped: true, reason: 'stock-changed' };
       setIngredients((current) => mergeBoyCentralStock(mergeBoyCentralMaster(current, [], [], snapshot).ingredients, snapshot));
       setRecipes((current) => mergeBoyCentralMaster(ingredients, current, [], snapshot).recipes);
       setModifierRecipes((current) => mergeBoyCentralMaster(ingredients, [], current, snapshot).modifierRecipes);
@@ -803,6 +810,8 @@ export default function App() {
       for (const job of pendingJobs) {
         try {
           await sendBoyCentralJob(job);
+          stockRevisionRef.current += 1;
+          if (job.type === 'STOCK_ADJUST' && job.movement) await queueConfirmedStockAudit(job);
           await updateLocalJob("centralSyncJobs", { ...job, status: "SYNCED", lastError: "" });
         } catch (error) {
           failed = true;
@@ -817,7 +826,7 @@ export default function App() {
       }
       await pruneCompletedLocalJobs("centralSyncJobs", ["SYNCED"], { keep: COMPLETED_JOB_RETENTION * 2 });
       await refreshQueues();
-      if (!failed && pullStock) await pullCentralStock();
+      if (!failed && pullStock) await pullCentralStock({ force: pendingJobs.length > 0 });
       return { sent: pendingJobs.length, failed };
     } finally {
       centralQueueSyncingRef.current = false;
@@ -997,11 +1006,14 @@ export default function App() {
       salesChannel,
       shiftId: openShift?.id || "TEST-SHIFT",
       note: isTestMode ? "TEST MODE - not saved" : "",
+      stockRequirements: requirements,
       printOptions,
     };
     const movements = isTestMode ? [] : makeSaleMovements(requirements, ingredients, order.id);
 
     if (!isTestMode) {
+      stockMutationPendingRef.current = true;
+      stockRevisionRef.current += 1;
       setIngredients((current) => applyStockMovement(current, requirements, "out", { allowNegative: allowNegativeStock }));
       setOrders((current) => [order, ...current]);
       setStockMovements((current) => [...movements, ...current].slice(0, 500));
@@ -1022,6 +1034,8 @@ export default function App() {
       }
     } catch (error) {
       console.error("Failed to queue order follow-up jobs", error);
+    } finally {
+      stockMutationPendingRef.current = false;
     }
     try {
       await refreshQueues();
@@ -1063,8 +1077,10 @@ export default function App() {
       voidStockRestored: stockRestored,
       voidNote: voidPayload.note || "",
     };
-    const restoreRequirements = stockRestored ? getOrderRequirements(order, catalog) : [];
+    const restoreRequirements = stockRestored ? (order.stockRequirements || getOrderRequirements(order, catalog)) : [];
     const restoreMovements = makeVoidStockMovements(restoreRequirements, ingredients, updatedOrder);
+    stockRevisionRef.current += 1;
+    await addLocalJob('centralSyncJobs', makeBoyCentralVoidJob(updatedOrder, restoreMovements));
 
     if (restoreRequirements.length) {
       setIngredients((current) => applyStockMovement(current, restoreRequirements, "in"));
@@ -1075,7 +1091,6 @@ export default function App() {
     }
 
     await addLocalJob("sheetSyncJobs", makeOrderVoidSheetJob(updatedOrder, restoreMovements));
-    await addLocalJob("centralSyncJobs", makeBoyCentralVoidJob(updatedOrder, restoreMovements));
     await refreshQueues();
     void flushCentralQueue();
     return true;
@@ -1175,6 +1190,23 @@ export default function App() {
     }
   }
 
+  async function queueConfirmedStockAudit(job) {
+    const movement = job.movement;
+    const sheetId = `AUDIT-${job.id}`;
+    if (!(await listLocalJobs('sheetSyncJobs')).some(row => row.id === sheetId)) {
+      await addLocalJob('sheetSyncJobs', { ...makeStockMovementSheetJob(movement), id: sheetId, syncId: sheetId });
+    }
+    if (resolvedSettings.lineStockAlertsEnabled) {
+      const lineId = `LINE-${job.id}`;
+      if (!(await listLocalJobs('lineNotifyJobs')).some(row => row.id === lineId)) {
+        await addLocalJob('lineNotifyJobs', { ...makeStockEditLineJob(movement), id: lineId });
+      }
+    }
+    setStockMovements(current => [movement, ...current.filter(row => row.id !== movement.id)].slice(0, 500));
+    if (resolvedSettings.sheetWebAppUrl) void flushSheetQueue();
+    if (resolvedSettings.lineStockAlertsEnabled && resolvedSettings.lineWebAppUrl) void flushLineQueue();
+  }
+
   async function recordExpense(expense) {
     if (isTestMode) {
       return { testMode: true };
@@ -1265,6 +1297,7 @@ export default function App() {
   function saveIngredient(nextIngredient) {
     const existing = ingredients.find((ingredient) => ingredient.id === nextIngredient.id);
     const normalizedNext = {
+      ...existing,
       ...nextIngredient,
       stock: Number(nextIngredient.stock || 0),
       minimumStock: Number(nextIngredient.minimumStock || 0),
@@ -1313,34 +1346,29 @@ export default function App() {
     setRecipes((current) => current.filter((recipe) => recipe.productId !== productId));
   }
 
-  function adjustStock({ ingredientId, quantityDelta, reason }) {
+  async function adjustStock({ ingredientId, quantityDelta, reason }) {
     if (isTestMode) {
-      alert("โหมดทดสอบ: ไม่ปรับสต็อกจริง");
-      return;
+      throw new Error('โหมดทดสอบ: ไม่ปรับสต็อกจริง');
     }
+    if (stockAdjustmentBusyRef.current) throw new Error('กำลังบันทึกการปรับสต็อก');
+    if (navigator.onLine === false) throw new Error('กรุณาเชื่อมต่ออินเทอร์เน็ตก่อนปรับสต็อก');
     const ingredient = ingredients.find((item) => item.id === ingredientId);
-    if (!ingredient || !quantityDelta) return;
-    const quantityBefore = Number(ingredient.stock || 0);
-    const nextStock = Math.max(0, quantityBefore + Number(quantityDelta));
-    const movement = {
-      id: `MOV-${Date.now()}`,
-      ingredientId,
-      ingredientName: ingredient.name,
-      type: "ADJUSTMENT",
-      sourceType: "ADJUSTMENT",
-      quantityBefore,
-      quantityDelta: nextStock - quantityBefore,
-      quantityAfter: nextStock,
-      unit: ingredient.unit,
-      reason: reason || "ปรับสต็อก manual",
-      sourceId: "manual",
-      createdAt: new Date().toISOString(),
-    };
-    setIngredients((current) =>
-      current.map((item) => (item.id === ingredientId ? { ...item, stock: nextStock } : item)),
-    );
-    setStockMovements((current) => [movement, ...current].slice(0, 500));
-    queueStockMovementAudit(movement);
+    stockAdjustmentBusyRef.current = true;
+    try {
+      await ensureBoyCentralDeviceSession();
+      const jobs = await listLocalJobs('centralSyncJobs');
+      if (jobs.some(job => job.type === 'STOCK_ADJUST' && job.sourceId === ingredientId && job.status !== 'SYNCED')) throw new Error('มีการปรับสินค้านี้รอส่งอยู่ กรุณาซิงก์คิวเดิม ห้ามบันทึกซ้ำ');
+      const job = makeStockAdjustmentJob(ingredient, quantityDelta, reason);
+      stockRevisionRef.current += 1;
+      await addLocalJob('centralSyncJobs', job);
+      await refreshQueues();
+      // No optimistic stock edit: only Central's acknowledged balance is displayed.
+      try { await flushCentralQueue(); } catch { /* Durable job remains available for retry. */ }
+      const saved = (await listLocalJobs('centralSyncJobs')).find(row => row.id === job.id);
+      return { pending: saved?.status !== 'SYNCED' };
+    } finally {
+      stockAdjustmentBusyRef.current = false;
+    }
   }
 
   async function resetOperationalData({ includeMasterData = false } = {}) {
@@ -1549,6 +1577,7 @@ export default function App() {
           {activeTab === "inventory" ? (
             <InventoryScreen
               adjustStock={adjustStock}
+              pendingAdjustments={queueLists.central.filter(job => job.type === 'STOCK_ADJUST' && job.status !== 'SYNCED')}
               deleteIngredient={deleteIngredient}
               expenseCategories={generalExpenseCategories}
               expenseSubcategories={generalExpenseSubcategories}
@@ -2934,7 +2963,7 @@ function ModifierModal({ allowMissingStock = false, confirmLabel = "เพิ่
     .filter((group) => group.modifiers.length);
   const safeQuantity = Math.max(1, Number.parseInt(quantity, 10) || 1);
   const modifierCounts = countModifierIds(modifierIds);
-  const selectedRecipeLines = modifierRecipes.flatMap((recipe) => {
+  const selectedRecipeLines = product.trackStock === false ? [] : modifierRecipes.flatMap((recipe) => {
     const modifierCount = Number(modifierCounts.get(recipe.modifierId) || 0);
     if (!modifierCount) return [];
     return [{ ingredientId: recipe.ingredientId, quantity: Math.max(0, recipe.quantity) * modifierCount * safeQuantity }];
@@ -2943,6 +2972,7 @@ function ModifierModal({ allowMissingStock = false, confirmLabel = "เพิ่
   const confirmDisabled = missing.length > 0 && !allowMissingStock;
   const [expandedGroupIds, setExpandedGroupIds] = useState(() => new Set(["addon"]));
   const getModifierStockWarning = (modifierId) => {
+    if (product.trackStock === false) return null;
     const recipeLines = modifierRecipes
       .filter((recipe) => recipe.modifierId === modifierId)
       .map((recipe) => ({ ingredientId: recipe.ingredientId, quantity: Math.max(0, recipe.quantity) * safeQuantity }))
@@ -3162,7 +3192,7 @@ function PaymentModal({ cart, onClose, onSubmit, total }) {
   );
 }
 
-function InventoryScreen({ adjustStock, deleteIngredient, expenseCategories = defaultGeneralExpenseCategories, expenseSubcategories = defaultGeneralExpenseSubcategories, ingredientCategories, ingredients, onAddPurchaseUnit, purchaseUnits, saveIngredient, setIngredientCategories, setIngredients }) {
+function InventoryScreen({ adjustStock, pendingAdjustments = [], deleteIngredient, expenseCategories = defaultGeneralExpenseCategories, expenseSubcategories = defaultGeneralExpenseSubcategories, ingredientCategories, ingredients, onAddPurchaseUnit, purchaseUnits, saveIngredient, setIngredientCategories, setIngredients }) {
   const [filter, setFilter] = useState("all");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [newCategory, setNewCategory] = useState("");
@@ -3174,6 +3204,7 @@ function InventoryScreen({ adjustStock, deleteIngredient, expenseCategories = de
   const selected = selectedId ? ingredients.find((item) => item.id === selectedId) : null;
   const [form, setForm] = useState(emptyIngredient());
   const [adjustment, setAdjustment] = useState({ mode: "in", quantity: "", reason: "" });
+  const [adjustmentSaving, setAdjustmentSaving] = useState(false);
   const [unitForm, setUnitForm] = useState({ label: "แพ็ค", ratio: 1 });
   const [editingUnitId, setEditingUnitId] = useState("");
   const [unitEditorOpen, setUnitEditorOpen] = useState(false);
@@ -3182,7 +3213,7 @@ function InventoryScreen({ adjustStock, deleteIngredient, expenseCategories = de
 
   useEffect(() => {
     if (selected) setForm(selected);
-  }, [selectedId, selected?.stock]);
+  }, [selectedId]);
 
   const savedForm = selected || emptyIngredient();
   const hasUnsavedChanges = editorOpen && JSON.stringify(normalizeIngredientForm(form)) !== JSON.stringify(normalizeIngredientForm(savedForm));
@@ -3270,11 +3301,16 @@ function InventoryScreen({ adjustStock, deleteIngredient, expenseCategories = de
 
   function saveForm(event) {
     event.preventDefault();
+    let unitsPerPack;
+    try { unitsPerPack = normalizePackSize(form.unitsPerPack); }
+    catch (error) { setEditorNotice(error.message); return; }
     const isNew = !selected;
     const purchaseLabel = (form.purchaseLabel || "").trim();
     const purchaseRatio = Number(form.purchaseRatio || 0);
     const next = {
+      ...selected,
       id: form.id || `ing_${Date.now()}`,
+      unitsPerPack,
       name: form.name || "",
       unit: form.unit || "ชิ้น",
       stock: selected ? Number(selected.stock || 0) : Number(form.stock || 0),
@@ -3382,9 +3418,9 @@ function InventoryScreen({ adjustStock, deleteIngredient, expenseCategories = de
     }
   }
 
-  function submitAdjustment(event) {
+  async function submitAdjustment(event) {
     event.preventDefault();
-    if (!selected) return;
+    if (!selected || adjustmentSaving) return;
     const quantity = Number(adjustment.quantity || 0);
     if (!Number.isFinite(quantity) || quantity <= 0) {
       setEditorNotice("กรุณาใส่จำนวนที่ต้องการปรับสต็อก");
@@ -3395,12 +3431,13 @@ function InventoryScreen({ adjustStock, deleteIngredient, expenseCategories = de
     const actionText = quantityDelta > 0 ? "เพิ่ม" : "ลด";
     const confirmed = window.confirm(`${actionText}สต็อก ${selected.name} ${money(Math.abs(quantityDelta))} ${selected.unit} ใช่ไหม?`);
     if (!confirmed) return;
-    adjustStock({
-      ingredientId: selected.id,
-      quantityDelta,
-      reason: adjustment.reason || `${actionText}สต็อก manual`,
-    });
-    setAdjustment({ mode: "in", quantity: "", reason: "" });
+    setAdjustmentSaving(true);
+    try {
+      const result = await adjustStock({ ingredientId: selected.id, quantityDelta, reason: adjustment.reason || `${actionText}สต็อก manual` });
+      setAdjustment({ mode: 'in', quantity: '', reason: '' });
+      setEditorNotice(result.pending ? 'บันทึกคิวในเครื่องแล้ว รอส่งฐานกลาง ห้ามปรับรายการเดิมซ้ำ' : 'ฐานกลางยืนยันการปรับแล้ว ยอดคงเหลือจะอัปเดตจากฐานกลาง');
+    } catch (error) { setEditorNotice(error.message); }
+    finally { setAdjustmentSaving(false); }
   }
 
   return (
@@ -3453,7 +3490,9 @@ function InventoryScreen({ adjustStock, deleteIngredient, expenseCategories = de
                   <h3>{item.name}</h3>
                   <p>ขั้นต่ำ {money(item.minimumStock)} {item.unit}</p>
                 </div>
-                <strong>{money(item.stock)} <small>{item.unit}</small></strong>
+                <strong>{formatPackStock(item.stock, item.unitsPerPack, item.unit)}</strong>
+                {Number(item.unitsPerPack) > 0 ? <small>รวม {money(item.stock)} {item.unit} · {item.unitsPerPack} {item.unit}/แพ็ก</small> : null}
+                {pendingAdjustments.some(job => job.sourceId === item.id) ? <small role="status">มีการปรับรอส่งฐานกลาง</small> : null}
                 <span>{out ? "หมดแล้ว" : low ? "ใกล้หมด" : "พร้อมขาย"}</span>
               </article>
             );
@@ -3492,10 +3531,11 @@ function InventoryScreen({ adjustStock, deleteIngredient, expenseCategories = de
             {formExpenseSubcategories.map((subcategory) => <option key={subcategory.id} value={subcategory.name}>{subcategory.name}</option>)}
           </select></label>
           <label className={hasUnsavedChanges && normalizeIngredientForm(form).unit !== normalizeIngredientForm(savedForm).unit ? "is-dirty" : ""}>หน่วยหลัก<input value={form.unit || ""} onChange={(event) => { setDeleteArmed(false); setForm((current) => ({ ...current, unit: event.target.value })); }} /></label>
+          <label>จำนวนต่อแพ็ก<input aria-label="จำนวนต่อแพ็ก" type="number" inputMode="numeric" min="1" step="1" placeholder="เว้นว่างหากไม่มีแพ็ก" value={form.unitsPerPack || ''} onChange={event => setForm(current => ({ ...current, unitsPerPack: event.target.value }))} /><small>หน่วยหลักต่อ 1 แพ็ก · เว้นว่างหากไม่มีแพ็ก</small></label>
           {selected ? (
             <div className="readonly-stock-field">
               <span>คงเหลือ</span>
-              <strong>{money(selected.stock)} {selected.unit}</strong>
+              <strong>{formatPackStock(selected.stock, form.unitsPerPack, selected.unit)}</strong>
               <small>ปรับจำนวนผ่านช่อง “ปรับ stock manual” ด้านล่างเท่านั้น</small>
             </div>
           ) : (
@@ -3547,7 +3587,8 @@ function InventoryScreen({ adjustStock, deleteIngredient, expenseCategories = de
               </div>
               <label>จำนวน<input inputMode="decimal" min="0" type="number" value={adjustment.quantity} onChange={(event) => setAdjustment((current) => ({ ...current, quantity: event.target.value }))} /></label>
               <label>เหตุผล<input value={adjustment.reason} onChange={(event) => setAdjustment((current) => ({ ...current, reason: event.target.value }))} placeholder="เช่น นับจริง, เสียหาย" /></label>
-              <button className="ghost-button" type="submit">บันทึกการปรับ</button>
+              <button className="ghost-button" type="submit" disabled={adjustmentSaving || pendingAdjustments.some(job => job.sourceId === selected.id)}>{adjustmentSaving ? 'กำลังส่งฐานกลาง…' : 'บันทึกการปรับ'}</button>
+              {pendingAdjustments.some(job => job.sourceId === selected.id) ? <p role="status">มีรายการรอส่ง · ใช้ปุ่มซิงก์ในตั้งค่าเพื่อลองส่งรายการเดิม</p> : null}
             </form>
           </>
         ) : null}
@@ -3877,6 +3918,8 @@ function MenuRecipeScreen({ deleteProduct, ingredients, menuCategories, products
           ))}
         </div>
         <div className={`recipe-toggle-box ${hasUnsavedChanges && (hasRecipe !== savedHasRecipe || JSON.stringify(normalizeRecipeDraft(recipeDraft)) !== JSON.stringify(normalizeRecipeDraft(savedRecipeDraft))) ? "is-dirty" : ""}`}>
+          <label className="check-line"><input type="checkbox" checked={productForm.trackStock !== false} onChange={event => setProductForm(current => ({ ...current, trackStock: event.target.checked }))} /> นับสต็อกเมื่อขายสินค้านี้</label>
+          {productForm.trackStock === false ? <div className="inline-warning">ไม่หักวัตถุดิบและตัวเลือกเสริมของสินค้านี้ · สูตรเดิมยังเก็บไว้</div> : null}
           <label className="check-line"><input checked={hasRecipe} onChange={(event) => { setDeleteArmed(false); setHasRecipe(event.target.checked); }} type="checkbox" /> มีวัตถุดิบในสูตร</label>
           {hasRecipe ? (
             <div className="recipe-line-list">
@@ -6909,6 +6952,7 @@ function emptyIngredient() {
     stock: 0,
     unit: "ชิ้น",
     minimumStock: 0,
+    unitsPerPack: 0,
     purchaseLabel: "แพ็ค",
     purchaseRatio: 1,
   };
@@ -6924,6 +6968,7 @@ function normalizeIngredientForm(item) {
     stock: Number(item?.stock || 0),
     unit: (item?.unit || "").trim(),
     minimumStock: Number(item?.minimumStock || 0),
+    unitsPerPack: Number(item?.unitsPerPack || 0),
     purchaseLabel: (item?.purchaseLabel || "").trim(),
     purchaseRatio: Number(item?.purchaseRatio || 0),
   };
@@ -6938,6 +6983,7 @@ function emptyProduct(category = categories[0]) {
     channelPrices: Object.fromEntries(salesChannels.map((channel) => [channel.id, 0])),
     channelAvailability: Object.fromEntries(salesChannels.map((channel) => [channel.id, true])),
     active: true,
+    trackStock: true,
     color: "bg-white",
     imageDataUrl: "",
     imageName: "",
@@ -6954,6 +7000,7 @@ function normalizeProductForm(product) {
     channelPrices: normalizeChannelPrices(product),
     channelAvailability: normalizeChannelAvailability(product),
     active: product?.active !== false,
+    trackStock: product?.trackStock !== false,
     color: product?.color || "bg-white",
     imageDataUrl: product?.imageDataUrl || "",
     imageName: product?.imageName || "",

@@ -1,5 +1,14 @@
 # Work Status
 
+## 2026-12-10: Burger 1.10 stock adjustment and pack display
+
+- Manual +/- stock changes now create durable `centralSyncJobs` of type `STOCK_ADJUST` and use the existing `public.pos_sync_event` API. No optimistic balance change; only Central's balance is shown. Lost responses retry the same external ID; a pending change blocks another adjustment of that ingredient. Unmapped items are rejected, not matched by name for a write. No live balances were changed during testing and no schema migration was needed.
+- `pos_app_state` ingredient settings cannot overwrite device stock while Central is loading; forced refresh also refuses pending jobs and discards a response if a stock operation occurred during its fetch. Existing settings payload shape remains compatible with older apps.
+- Staff can edit optional `unitsPerPack` in ingredient settings (blank = no packs). Quantities and recipes remain in base units. Product `trackStock=false` skips that product's base and modifier deductions without deleting recipes; this is a POS sale rule, not a change to the global master item's `track_stock`. New orders retain the original deduction requirements for voids.
+- Central stock movements retain the deployed `canonical_stock_movement_mirror` trigger. Existing local Sheet/LINE audit queues are created only after Central confirms, with stable IDs on retries. They record the confirmed delta and Central reference; before/after are blank because concurrent devices make a client-side estimate unsafe. Exact balances remain in Central's stock movement ledger. Actual Sheet/LINE delivery was not verified in this task.
+- Unit tests and isolated browser mocks cover pack/no-pack, adjustments, lost response/reload/deduplication, stale settings, pending/late stock fetch guards and 390 px layout. Actual tablet install is pending: no ADB device was connected. Do not clear app data or replay historical edits; count current stock and adjust deliberately after installation.
+- Dependencies were installed from the existing npm lockfile (Capacitor 8.5.1). npm reported 17 existing audit findings; no automatic/force dependency upgrades were made. Do not describe the dependency audit as clean.
+
 ## 2026-11-15: Prepared Burger 1.9 partial purchase receiving
 
 - Version 1.9/code 10 adds per-bill checkbox receiving, actual quantities, partial/final receipt and recent history. An uncertain network response persists the exact request ID/payload across reload; no automatic stock re-add on retry. Old sales, shifts, queues, recipes and photos are untouched.
